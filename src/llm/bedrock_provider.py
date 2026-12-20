@@ -1,19 +1,40 @@
 import asyncio
 import boto3
+from botocore.config import Config
 from typing import Any, Optional
 from src.llm.base import LLMProvider, LLMResponse, Message, ToolCall
 
 
 class BedrockConverseProvider(LLMProvider):
-    """Production LLM provider using Amazon Bedrock Converse API."""
+    """Production LLM provider using Amazon Bedrock Converse API.
+
+    Reliability notes:
+    - `botocore` internal retries are disabled (`total_max_attempts=1`) so ONLY
+      `run_with_resilience` controls retries, preventing stacked retry amplification.
+    - `max_pool_connections` should match or exceed `max_llm_concurrency` so urllib3
+      connection pooling never becomes a hidden bottleneck.
+    """
 
     def __init__(
         self,
         model_id: str = "anthropic.claude-sonnet-4-20250514-v1:0",
         region_name: str = "us-east-1",
+        max_pool_connections: int = 20,
+        connect_timeout: float = 5.0,
+        read_timeout: float = 15.0,
     ):
         self.model_id = model_id
-        self.client = boto3.client("bedrock-runtime", region_name=region_name)
+        self.boto_config = Config(
+            retries={"total_max_attempts": 1, "mode": "standard"},
+            max_pool_connections=max_pool_connections,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+        )
+        self.client = boto3.client(
+            "bedrock-runtime",
+            region_name=region_name,
+            config=self.boto_config,
+        )
 
     def _to_bedrock_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         bedrock_msgs = []

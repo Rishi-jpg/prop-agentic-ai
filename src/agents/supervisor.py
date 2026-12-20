@@ -1,9 +1,15 @@
 import json
+import re
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel, Field, ValidationError
 
 from src.agents.base_agent import AgentResult, MCPAgent
+from src.agents.concurrency import (
+    AsyncConcurrencyLimiter,
+    AsyncExecutionConfig,
+    run_with_resilience,
+)
 from src.agents.specialists import (
     create_leasing_agent,
     create_maintenance_agent,
@@ -32,22 +38,85 @@ Routing Rules:
 """
 
 
-class SupervisorOrchestrator:
-    """Routes incoming requests to specialized MCP agents."""
+_FAST_ROUTE_PATTERNS: tuple[tuple[AgentRoute, re.Pattern[str]], ...] = (
+    (
+        AgentRoute.MAINTENANCE,
+        re.compile(r"\b(burst pipe|water leak|broken|hvac|plumbing|electrical|work order|ac not working|no heat)\b"),
+    ),
+    (
+        AgentRoute.POLICY,
+        re.compile(r"\b(quiet hours|late fee|security deposit|pet fee|pet policy|lease term|rent due date)\b"),
+    ),
+    (
+        AgentRoute.LEASING,
+        re.compile(r"\b(book(?: a)? tour|available units?|income qualification|3x rent)\b"),
+    ),
+)
 
-    def __init__(self, llm: LLMProvider):
+
+class SupervisorOrchestrator:
+    """Routes incoming requests to specialized MCP agents with shared concurrency limits."""
+
+    def __init__(
+        self,
+        llm: LLMProvider,
+        concurrency_config: Optional[AsyncExecutionConfig] = None,
+        limiter: Optional[AsyncConcurrencyLimiter] = None,
+        enable_fast_path_routing: bool = False,
+        metrics: Any = None,
+    ):
         self.llm = llm
+        self.limiter = limiter or AsyncConcurrencyLimiter(config=concurrency_config)
+        self.concurrency_config = self.limiter.config
+        self.enable_fast_path_routing = enable_fast_path_routing
+        self.metrics = metrics
         self.agents: dict[AgentRoute, MCPAgent] = {
-            AgentRoute.LEASING: create_leasing_agent(llm),
-            AgentRoute.MAINTENANCE: create_maintenance_agent(llm),
-            AgentRoute.POLICY: create_policy_agent(llm),
+            AgentRoute.LEASING: create_leasing_agent(llm, limiter=self.limiter, metrics=metrics),
+            AgentRoute.MAINTENANCE: create_maintenance_agent(llm, limiter=self.limiter, metrics=metrics),
+            AgentRoute.POLICY: create_policy_agent(llm, limiter=self.limiter, metrics=metrics),
         }
 
+    def attach_metrics(self, metrics: Any) -> None:
+        """Attach a shared RuntimeMetrics collector to the router and all specialists."""
+        self.metrics = metrics
+        for agent in self.agents.values():
+            agent.metrics = metrics
+
+    def _try_fast_route(self, user_input: str) -> Optional[RouteDecision]:
+        """Deterministic zero-LLM-call route match for unambiguous intents."""
+        lowered = user_input.lower()
+        matches = [
+            route for route, pattern in _FAST_ROUTE_PATTERNS if pattern.search(lowered)
+        ]
+        # Only fast-route when exactly one domain matches unambiguously.
+        if len(matches) == 1:
+            return RouteDecision(
+                route=matches[0],
+                reasoning="Fast-path deterministic intent match",
+            )
+        return None
+
     async def route(self, user_input: str) -> RouteDecision:
-        resp = await self.llm.generate(
-            messages=[Message(role="user", content=user_input)],
-            system_prompt=SUPERVISOR_PROMPT,
-            temperature=0.0,
+        if self.enable_fast_path_routing:
+            fast = self._try_fast_route(user_input)
+            if fast is not None:
+                return fast
+
+        cfg = self.concurrency_config
+        resp = await run_with_resilience(
+            lambda: self.llm.generate(
+                messages=[Message(role="user", content=user_input)],
+                system_prompt=SUPERVISOR_PROMPT,
+                temperature=0.0,
+            ),
+            semaphore=self.limiter.llm_semaphore,
+            timeout_seconds=cfg.llm_timeout_seconds,
+            max_retries=cfg.max_retries,
+            base_delay_seconds=cfg.retry_base_delay_seconds,
+            max_delay_seconds=cfg.retry_max_delay_seconds,
+            jitter=cfg.retry_jitter,
+            metrics=self.metrics,
+            pool_name="llm",
         )
         try:
             data = json.loads(resp.content)
@@ -57,9 +126,16 @@ class SupervisorOrchestrator:
             return RouteDecision(route=AgentRoute.POLICY, reasoning="Fallback due to invalid router JSON")
 
     async def handle_request(
-        self, user_input: str, history: Optional[list[Message]] = None
+        self,
+        user_input: str,
+        history: Optional[list[Message]] = None,
+        max_token_budget: Optional[int] = None,
     ) -> tuple[RouteDecision, AgentResult]:
         decision = await self.route(user_input)
         specialist = self.agents[decision.route]
-        result = await specialist.run(user_input=user_input, history=history)
+        result = await specialist.run(
+            user_input=user_input,
+            history=history,
+            max_token_budget=max_token_budget,
+        )
         return decision, result

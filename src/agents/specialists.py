@@ -1,9 +1,18 @@
+from typing import Optional
+
 from src.agents.base_agent import MCPAgent
+from src.agents.concurrency import AsyncConcurrencyLimiter, AsyncExecutionConfig
 from src.llm.base import LLMProvider
 from src.mcp_servers.leasing_server import mcp as leasing_mcp
 from src.mcp_servers.maintenance_server import mcp as maintenance_mcp
 
-def create_leasing_agent(llm: LLMProvider) -> MCPAgent:
+
+def create_leasing_agent(
+    llm: LLMProvider,
+    concurrency_config: Optional[AsyncExecutionConfig] = None,
+    limiter: Optional[AsyncConcurrencyLimiter] = None,
+    metrics: object = None,
+) -> MCPAgent:
     return MCPAgent(
         name="leasing_agent",
         system_prompt=(
@@ -13,9 +22,18 @@ def create_leasing_agent(llm: LLMProvider) -> MCPAgent:
         ),
         llm=llm,
         mcp_server=leasing_mcp,
+        concurrency_config=concurrency_config,
+        limiter=limiter,
+        metrics=metrics,
     )
 
-def create_maintenance_agent(llm: LLMProvider) -> MCPAgent:
+
+def create_maintenance_agent(
+    llm: LLMProvider,
+    concurrency_config: Optional[AsyncExecutionConfig] = None,
+    limiter: Optional[AsyncConcurrencyLimiter] = None,
+    metrics: object = None,
+) -> MCPAgent:
     return MCPAgent(
         name="maintenance_agent",
         system_prompt=(
@@ -26,9 +44,18 @@ def create_maintenance_agent(llm: LLMProvider) -> MCPAgent:
         ),
         llm=llm,
         mcp_server=maintenance_mcp,
+        concurrency_config=concurrency_config,
+        limiter=limiter,
+        metrics=metrics,
     )
 
-def create_policy_agent(llm: LLMProvider) -> MCPAgent:
+
+def create_policy_agent(
+    llm: LLMProvider,
+    concurrency_config: Optional[AsyncExecutionConfig] = None,
+    limiter: Optional[AsyncConcurrencyLimiter] = None,
+    metrics: object = None,
+) -> MCPAgent:
     return MCPAgent(
         name="policy_agent",
         system_prompt=(
@@ -42,4 +69,7 @@ def create_policy_agent(llm: LLMProvider) -> MCPAgent:
         ),
         llm=llm,
         mcp_server=None,
+        concurrency_config=concurrency_config,
+        limiter=limiter,
+        metrics=metrics,
     )

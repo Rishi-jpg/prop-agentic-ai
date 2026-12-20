@@ -1,59 +1,16 @@
+import asyncio
 from datetime import datetime
 import uuid
-from typing import Optional
 from fastmcp import FastMCP
 
-from src.domain.models import PropertyUnit, TourBooking, UnitStatus
+from src.domain.models import TourBooking, UnitStatus
+from src.storage.db import get_default_store
 
 mcp = FastMCP("LeasingService")
 
-# In-memory store for local dev...swap for postgres db in production
-
-UNITS_DB: dict[str, PropertyUnit] = {
-    "BLDG-A-302": PropertyUnit(
-        unit_id="BLDG-A-302",
-        building_name="DLF Rose",
-        bedrooms=2,
-        bathrooms=2.0,
-        monthly_rent=2450.0,
-        sqft=1050,
-        pet_friendly=True,
-        couple_friendly=True,
-        status=UnitStatus.AVAILABLE,
-        available_date="2026-12-01",
-    ),
-    "BLDG-A-105": PropertyUnit(
-        unit_id="BLDG-A-105",
-        building_name="DLF Rose",
-        bedrooms=1,
-        bathrooms=1.0,
-        monthly_rent=1800.0,
-        sqft=720,
-        pet_friendly=False,
-        couple_friendly=False,
-        status=UnitStatus.AVAILABLE,
-        available_date="2026-11-25",
-    ),
-    "BLDG-B-401": PropertyUnit(
-        unit_id="BLDG-B-401",
-        building_name="DLF Rose",
-        bedrooms=0,
-        bathrooms=1.0,
-        monthly_rent=1550.0,
-        sqft=540,
-        pet_friendly=True,
-        couple_friendly=True,
-        status=UnitStatus.OCCUPIED,
-        available_date=None,
-    ),
-}
-
-TOURS_DB: dict[str, TourBooking] = {}
-
-
 
 @mcp.tool()
-def search_available_units(
+async def search_available_units(
     max_rent: float | None = None,
     min_bedrooms: int | None = None,
     pet_friendly: bool | None = None,
@@ -67,26 +24,21 @@ def search_available_units(
         pet_friendly: If True, only return units that allow pets.
         couple_friendly: If True, only return units that allow couples.
     """
-    matches = []
-    for unit in UNITS_DB.values():
-        if unit.status != UnitStatus.AVAILABLE:
-            continue
-        if max_rent is not None and unit.monthly_rent > max_rent:
-            continue
-        if min_bedrooms is not None and unit.bedrooms < min_bedrooms:
-            continue
-        if pet_friendly is not None and unit.pet_friendly != pet_friendly:
-            continue
-        if couple_friendly is not None and unit.couple_friendly != couple_friendly:
-            continue
-        matches.append(unit.model_dump())
-    return matches
+    store = get_default_store()
+    units = await asyncio.to_thread(
+        store.search_units,
+        max_rent=max_rent,
+        min_bedrooms=min_bedrooms,
+        pet_friendly=pet_friendly,
+        couple_friendly=couple_friendly,
+    )
+    return [unit.model_dump() for unit in units]
 
 
 @mcp.tool()
-def check_income_qualification(unit_id: str, monthly_gross_income: float) -> dict:
+async def check_income_qualification(unit_id: str, monthly_gross_income: float) -> dict:
     """Verify if a prospect meets the 3x monthly rent income requirement."""
-    unit = UNITS_DB.get(unit_id)
+    unit = await asyncio.to_thread(get_default_store().get_unit, unit_id)
     if not unit:
         return {"error": f"Unit '{unit_id}' not found."}
 
@@ -101,14 +53,16 @@ def check_income_qualification(unit_id: str, monthly_gross_income: float) -> dic
 
 
 @mcp.tool()
-def book_property_tour(
+async def book_property_tour(
     unit_id: str,
     prospect_name: str,
     prospect_email: str,
     scheduled_time_iso: str,
+    idempotency_key: str | None = None,
 ) -> dict:
     """Book an in-person tour for an available unit (time in ISO 8601 format)."""
-    unit = UNITS_DB.get(unit_id)
+    store = get_default_store()
+    unit = await asyncio.to_thread(store.get_unit, unit_id)
     if not unit:
         return {"error": f"Unit '{unit_id}' not found."}
     if unit.status != UnitStatus.AVAILABLE:
@@ -126,7 +80,7 @@ def book_property_tour(
         prospect_email=prospect_email,
         scheduled_time=scheduled_dt,
     )
-    TOURS_DB[booking.booking_id] = booking
-    return booking.model_dump(mode="json")
-
-
+    saved = await asyncio.to_thread(
+        store.save_tour, booking, idempotency_key=idempotency_key
+    )
+    return saved.model_dump(mode="json")

@@ -1,21 +1,24 @@
+import asyncio
 import uuid
 from fastmcp import FastMCP
 
 from src.domain.models import MaintenancePriority, WorkOrder
+from src.storage.db import get_default_store
 
 mcp = FastMCP("MaintenanceServices")
 
 APPROVAL_COST_THRESHOLD = 500.0
-WORK_ORDERS_DB: dict[str, WorkOrder] = {}
+
 
 @mcp.tool()
-def create_work_order(
+async def create_work_order(
     unit_id: str,
     tenant_name: str,
     category: str,
     description: str,
     priority: str,
     estimated_cost: float = 0.0,
+    idempotency_key: str | None = None,
 ) -> dict:
     """
     Log a maintenance work order.
@@ -40,14 +43,18 @@ def create_work_order(
         estimated_cost=estimated_cost,
         requires_human_approval=needs_approval,
     )
-    WORK_ORDERS_DB[order.ticket_id] = order
-    return order.model_dump(mode="json")
+    saved = await asyncio.to_thread(
+        get_default_store().save_work_order,
+        order,
+        idempotency_key=idempotency_key,
+    )
+    return saved.model_dump(mode="json")
 
 
 @mcp.tool()
-def get_work_order_status(ticket_id: str) -> dict:
+async def get_work_order_status(ticket_id: str) -> dict:
     """Fetch an existing work order by its ticket ID."""
-    order = WORK_ORDERS_DB.get(ticket_id)
+    order = await asyncio.to_thread(get_default_store().get_work_order, ticket_id)
     if not order:
         return {"error": f"Work order '{ticket_id}' not found."}
     return order.model_dump(mode="json")
