@@ -48,6 +48,11 @@ class RuntimeMetrics:
         self.retries_total = 0
         self.timeouts_total = 0
         self.errors_total = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.sla_breaches_total = 0
+        self.hallucination_flagged_total = 0
+        self._hallucination_risks: deque[float] = deque(maxlen=max_samples)
         self._queue_wait_ms: dict[str, deque[float]] = {
             "llm": deque(maxlen=max_samples),
             "tool": deque(maxlen=max_samples),
@@ -72,6 +77,23 @@ class RuntimeMetrics:
         with self._lock:
             self.errors_total += count
 
+    def record_cache(self, hit: bool) -> None:
+        with self._lock:
+            if hit:
+                self.cache_hits += 1
+            else:
+                self.cache_misses += 1
+
+    def record_sla_breach(self, count: int = 1) -> None:
+        with self._lock:
+            self.sla_breaches_total += count
+
+    def record_hallucination(self, risk: float, flagged: bool) -> None:
+        with self._lock:
+            self._hallucination_risks.append(risk)
+            if flagged:
+                self.hallucination_flagged_total += 1
+
     def record_request(self, status: str, latency_ms: float, total_tokens: int) -> None:
         with self._lock:
             self.requests_total += 1
@@ -82,6 +104,8 @@ class RuntimeMetrics:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             lat = list(self._latency_ms)
+            risks = list(self._hallucination_risks)
+            total_cache = self.cache_hits + self.cache_misses
             waits = {
                 pool: {
                     "p50_ms": _percentile(list(buf), 50),
@@ -97,8 +121,16 @@ class RuntimeMetrics:
                 "retries_total": self.retries_total,
                 "timeouts_total": self.timeouts_total,
                 "errors_total": self.errors_total,
+                "cache_hits": self.cache_hits,
+                "cache_misses": self.cache_misses,
+                "cache_hit_rate": round(self.cache_hits / total_cache, 4) if total_cache else 0.0,
+                "sla_breaches_total": self.sla_breaches_total,
+                "hallucination_flagged_total": self.hallucination_flagged_total,
+                "hallucination_risk_avg": round(sum(risks) / len(risks), 4) if risks else 0.0,
+                "hallucination_risk_p95": _percentile(risks, 95),
                 "latency_p50_ms": _percentile(lat, 50),
                 "latency_p95_ms": _percentile(lat, 95),
+                "latency_p99_ms": _percentile(lat, 99),
                 "queue_wait": waits,
             }
 

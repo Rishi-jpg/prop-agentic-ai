@@ -19,6 +19,7 @@ class AgentResult(BaseModel):
     agent_name: str
     response: str
     tool_calls_made: list[dict[str, Any]] = Field(default_factory=list)
+    retrieved_docs: list[dict[str, Any]] = Field(default_factory=list)
     total_tokens: int = 0
     budget_exceeded: bool = False
 
@@ -95,6 +96,8 @@ class MCPAgent:
         tool_cache_ttl_seconds: float = 60.0,
         max_token_budget: Optional[int] = None,
         metrics: Any = None,
+        rag: Any = None,
+        rag_top_k: int = 3,
     ):
         self.name = name
         self.system_prompt = system_prompt
@@ -106,10 +109,37 @@ class MCPAgent:
         self.tool_cache_ttl_seconds = tool_cache_ttl_seconds
         self.max_token_budget = max_token_budget
         self.metrics = metrics
+        self.rag = rag
+        self.rag_top_k = rag_top_k
 
         self._cached_llm_tools: Optional[list[dict[str, Any]]] = None
         self._cached_idempotency_support: dict[str, bool] = {}
         self._tool_cache_expires_at: float = 0.0
+
+    def _retrieve_context(
+        self, user_input: str
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Retrieve grounded hybrid-RAG chunks into a per-run system prompt."""
+        if self.rag is None:
+            return self.system_prompt, []
+        hits = self.rag.search(user_input, top_k=self.rag_top_k)
+        if not hits:
+            return self.system_prompt, []
+        context_block = self.rag.format_context(hits)
+        retrieved_docs = [
+            {
+                "chunk_id": h.chunk.chunk_id,
+                "doc_id": h.chunk.doc_id,
+                "title": h.chunk.title,
+                "content": h.chunk.content,
+                "bm25_score": h.bm25_score,
+                "vector_score": h.vector_score,
+                "rrf_score": h.rrf_score,
+            }
+            for h in hits
+        ]
+        prompt = f"{self.system_prompt}\n\n{context_block}"
+        return prompt, retrieved_docs
 
     def invalidate_tool_cache(self) -> None:
         """Force the next `run()` to re-fetch MCP tool schemas."""
@@ -121,12 +151,16 @@ class MCPAgent:
         self,
         messages: list[Message],
         tools: Optional[list[dict[str, Any]]] = None,
+        system_prompt: Optional[str] = None,
     ) -> LLMResponse:
         cfg = self.concurrency_config
+        effective_prompt = (
+            self.system_prompt if system_prompt is None else system_prompt
+        )
         return await run_with_resilience(
             lambda: self.llm.generate(
                 messages=messages,
-                system_prompt=self.system_prompt,
+                system_prompt=effective_prompt,
                 tools=tools,
             ),
             semaphore=self.limiter.llm_semaphore,
@@ -253,14 +287,18 @@ class MCPAgent:
         budget = self.max_token_budget if max_token_budget is None else max_token_budget
         total_tokens = 0
         tool_calls: list[dict[str, Any]] = []
+        effective_prompt, retrieved_docs = self._retrieve_context(user_input)
 
         # Agent has no MCP Server
         if self.mcp_server is None:
-            response = await self._call_llm(messages=messages)
+            response = await self._call_llm(
+                messages=messages, system_prompt=effective_prompt
+            )
             total_tokens = response.input_tokens + response.output_tokens
             return AgentResult(
                 agent_name=self.name,
                 response=response.content,
+                retrieved_docs=retrieved_docs,
                 total_tokens=total_tokens,
                 budget_exceeded=(budget is not None and total_tokens > budget),
             )
@@ -278,11 +316,16 @@ class MCPAgent:
                             "was reached. Please narrow your question and try again."
                         ),
                         tool_calls_made=tool_calls,
+                        retrieved_docs=retrieved_docs,
                         total_tokens=total_tokens,
                         budget_exceeded=True,
                     )
 
-                response = await self._call_llm(messages=messages, tools=llm_tools)
+                response = await self._call_llm(
+                    messages=messages,
+                    tools=llm_tools,
+                    system_prompt=effective_prompt,
+                )
                 total_tokens += response.input_tokens + response.output_tokens
 
                 if not response.tool_calls:
@@ -290,6 +333,7 @@ class MCPAgent:
                         agent_name=self.name,
                         response=response.content,
                         tool_calls_made=tool_calls,
+                        retrieved_docs=retrieved_docs,
                         total_tokens=total_tokens,
                         budget_exceeded=(budget is not None and total_tokens > budget),
                     )
@@ -303,6 +347,7 @@ class MCPAgent:
                             "token budget for this request was exceeded."
                         ),
                         tool_calls_made=tool_calls,
+                        retrieved_docs=retrieved_docs,
                         total_tokens=total_tokens,
                         budget_exceeded=True,
                     )
@@ -335,6 +380,7 @@ class MCPAgent:
                 "within the allowed tool execution steps."
             ),
             tool_calls_made=tool_calls,
+            retrieved_docs=retrieved_docs,
             total_tokens=total_tokens,
             budget_exceeded=(budget is not None and total_tokens > budget),
         )

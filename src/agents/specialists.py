@@ -5,6 +5,7 @@ from src.agents.concurrency import AsyncConcurrencyLimiter, AsyncExecutionConfig
 from src.llm.base import LLMProvider
 from src.mcp_servers.leasing_server import mcp as leasing_mcp
 from src.mcp_servers.maintenance_server import mcp as maintenance_mcp
+from src.rag.hybrid_rag import HybridRAG, create_default_policy_rag
 
 
 def create_leasing_agent(
@@ -55,12 +56,13 @@ def create_policy_agent(
     concurrency_config: Optional[AsyncExecutionConfig] = None,
     limiter: Optional[AsyncConcurrencyLimiter] = None,
     metrics: object = None,
+    rag: Optional[HybridRAG] = None,
 ) -> MCPAgent:
     return MCPAgent(
         name="policy_agent",
         system_prompt=(
             "You are a Lease & Community Policy Assistant for DLF Rose Properties. "
-            "Answer questions strictly based on these community rules:\n"
+            "Answer questions strictly based on the retrieved policy context:\n"
             "- Standard lease term: 12 months (6-month option adds Rs 10000/mo).\n"
             "- Security deposit: 1 month's rent.\n"
             "- Pet policy: Max 2 pets in pet-friendly units, Rs 5000 non-refundable fee + Rs1000/mo pet rent.\n"
@@ -72,4 +74,5 @@ def create_policy_agent(
         concurrency_config=concurrency_config,
         limiter=limiter,
         metrics=metrics,
+        rag=rag if rag is not None else create_default_policy_rag(),
     )

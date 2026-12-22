@@ -259,6 +259,72 @@ async def warmup_process_pool(
     )
 
 
+async def run_hedged_request(
+    operation: Callable[[], Awaitable[T]],
+    *,
+    hedge_delay_seconds: float,
+    timeout_seconds: float,
+    semaphore: Optional[asyncio.Semaphore] = None,
+    metrics: Any = None,
+    pool_name: str = "llm_hedge",
+) -> T:
+    """Reduce p95/p99 tail latency for **idempotent read-only** calls via hedging.
+
+    Launches the primary request; if it has not completed within `hedge_delay_seconds`,
+    fires one backup attempt, returns the first successful result, and cancels the loser.
+    Never use this for mutating/non-idempotent writes.
+    """
+    if hedge_delay_seconds <= 0:
+        raise ValueError("hedge_delay_seconds must be > 0")
+
+    async def _attempt() -> T:
+        if semaphore is None:
+            return await asyncio.wait_for(operation(), timeout=timeout_seconds)
+        wait_start = time.perf_counter()
+        async with semaphore:
+            if metrics is not None:
+                metrics.record_queue_wait(
+                    pool_name, (time.perf_counter() - wait_start) * 1000
+                )
+            return await asyncio.wait_for(operation(), timeout=timeout_seconds)
+
+    primary = asyncio.create_task(_attempt())
+    done, _ = await asyncio.wait({primary}, timeout=hedge_delay_seconds)
+    if primary in done:
+        return primary.result()
+
+    backup = asyncio.create_task(_attempt())
+    pending: set[asyncio.Task[T]] = {primary, backup}
+    first_error: Optional[BaseException] = None
+
+    try:
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is None:
+                    result = task.result()
+                    for remaining in pending:
+                        remaining.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    return result
+                if first_error is None:
+                    first_error = exc
+    except asyncio.CancelledError:
+        primary.cancel()
+        backup.cancel()
+        await asyncio.gather(primary, backup, return_exceptions=True)
+        raise
+
+    assert first_error is not None
+    raise first_error
+
+
 async def run_cpu_bound(
     func: Callable[..., T],
     *args: Any,

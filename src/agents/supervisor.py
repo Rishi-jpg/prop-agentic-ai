@@ -8,6 +8,7 @@ from src.agents.base_agent import AgentResult, MCPAgent
 from src.agents.concurrency import (
     AsyncConcurrencyLimiter,
     AsyncExecutionConfig,
+    run_hedged_request,
     run_with_resilience,
 )
 from src.agents.specialists import (
@@ -16,6 +17,7 @@ from src.agents.specialists import (
     create_policy_agent,
 )
 from src.llm.base import LLMProvider, Message
+from src.rag.hybrid_rag import HybridRAG
 
 class AgentRoute(str, Enum):
     LEASING = "leasing"
@@ -64,16 +66,19 @@ class SupervisorOrchestrator:
         limiter: Optional[AsyncConcurrencyLimiter] = None,
         enable_fast_path_routing: bool = False,
         metrics: Any = None,
+        rag: Optional[HybridRAG] = None,
+        route_hedge_delay_seconds: Optional[float] = None,
     ):
         self.llm = llm
         self.limiter = limiter or AsyncConcurrencyLimiter(config=concurrency_config)
         self.concurrency_config = self.limiter.config
         self.enable_fast_path_routing = enable_fast_path_routing
         self.metrics = metrics
+        self.route_hedge_delay_seconds = route_hedge_delay_seconds
         self.agents: dict[AgentRoute, MCPAgent] = {
             AgentRoute.LEASING: create_leasing_agent(llm, limiter=self.limiter, metrics=metrics),
             AgentRoute.MAINTENANCE: create_maintenance_agent(llm, limiter=self.limiter, metrics=metrics),
-            AgentRoute.POLICY: create_policy_agent(llm, limiter=self.limiter, metrics=metrics),
+            AgentRoute.POLICY: create_policy_agent(llm, limiter=self.limiter, metrics=metrics, rag=rag),
         }
 
     def attach_metrics(self, metrics: Any) -> None:
@@ -103,21 +108,35 @@ class SupervisorOrchestrator:
                 return fast
 
         cfg = self.concurrency_config
-        resp = await run_with_resilience(
-            lambda: self.llm.generate(
+
+        def _invoke_router():
+            return self.llm.generate(
                 messages=[Message(role="user", content=user_input)],
                 system_prompt=SUPERVISOR_PROMPT,
                 temperature=0.0,
-            ),
-            semaphore=self.limiter.llm_semaphore,
-            timeout_seconds=cfg.llm_timeout_seconds,
-            max_retries=cfg.max_retries,
-            base_delay_seconds=cfg.retry_base_delay_seconds,
-            max_delay_seconds=cfg.retry_max_delay_seconds,
-            jitter=cfg.retry_jitter,
-            metrics=self.metrics,
-            pool_name="llm",
-        )
+            )
+
+        if self.route_hedge_delay_seconds is not None:
+            resp = await run_hedged_request(
+                _invoke_router,
+                hedge_delay_seconds=self.route_hedge_delay_seconds,
+                timeout_seconds=cfg.llm_timeout_seconds,
+                semaphore=self.limiter.llm_semaphore,
+                metrics=self.metrics,
+                pool_name="llm",
+            )
+        else:
+            resp = await run_with_resilience(
+                _invoke_router,
+                semaphore=self.limiter.llm_semaphore,
+                timeout_seconds=cfg.llm_timeout_seconds,
+                max_retries=cfg.max_retries,
+                base_delay_seconds=cfg.retry_base_delay_seconds,
+                max_delay_seconds=cfg.retry_max_delay_seconds,
+                jitter=cfg.retry_jitter,
+                metrics=self.metrics,
+                pool_name="llm",
+            )
         try:
             data = json.loads(resp.content)
             return RouteDecision(**data)
